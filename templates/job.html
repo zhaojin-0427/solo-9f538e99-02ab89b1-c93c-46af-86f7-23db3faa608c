@@ -212,6 +212,125 @@
       </ul>
     </div>
 
+    <div class="card">
+      <h2>毛边上报与复检</h2>
+      <form method="post" action="{{ url_for('create_edge_report_route', job_id=job.id) }}" id="burr-form">
+        <label class="field">
+          <span>发现毛边的纸片（含已分纸片，按其留存旧边追溯）</span>
+          <select name="piece_id" id="burr-piece" required>
+            {% for p in pieces|sort(attribute='id') %}
+            <option value="{{ p.id }}"
+                    data-x0="{{ p.x0 }}" data-y0="{{ p.y0 }}" data-x1="{{ p.x1 }}" data-y1="{{ p.y1 }}">
+              #{{ p.id }} · [{{ p.x0 }},{{ p.y0 }}]–[{{ p.x1 }},{{ p.y1 }}]
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>毛边所在边</span>
+          <select name="edge" id="burr-edge" required>
+            <option value="N">N · 横边（上边，自左端量 x）</option>
+            <option value="S">S · 横边（下边，自左端量 x）</option>
+            <option value="W">W · 竖边（左边，自上端量 y）</option>
+            <option value="E">E · 竖边（右边，自上端量 y）</option>
+          </select>
+        </label>
+        <div class="row">
+          <label class="field">
+            <span>起点 (mm)</span>
+            <input type="number" name="start" id="burr-start" step="1" required placeholder="横边自左端 / 竖边自上端">
+          </label>
+          <label class="field">
+            <span>终点 (mm)</span>
+            <input type="number" name="end" id="burr-end" step="1" required>
+          </label>
+        </div>
+        <p class="hint" id="burr-hint"></p>
+        <button class="btn block secondary" type="submit" style="margin-top:8px">登记毛边并找对片复检</button>
+        <div class="rule-note">
+          区间为整数毫米、左闭右开，按横边左端或竖边上端量起。原纸边没有对片、只碰端点的子段无需复检；
+          系统会找出切出这条边的那一刀，在刀口另一侧仍保留对应区段的纸片上开出待检子段。
+        </div>
+      </form>
+
+      {% if inspection.reports %}
+      <h3 style="margin-top:16px">毛边上报记录（{{ inspection.reports|length }}）</h3>
+      <div class="table-scroll" style="max-height:200px">
+        <table>
+          <thead><tr><th>纸片</th><th>边</th><th>区间</th></tr></thead>
+          <tbody>
+          {% for r in inspection.reports %}
+            <tr>
+              <td>#{{ r.piece_id }}</td>
+              <td>{{ r.edge_cn }}</td>
+              <td><code class="pos">[{{ r.start }}, {{ r.end }})</code></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+
+      <h3 style="margin-top:16px">待复检（{{ inspection.pending|length }}）</h3>
+      {% if inspection.pending %}
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>纸片</th><th>边</th><th>刻度起–止</th><th class="num">登记结果</th></tr></thead>
+          <tbody>
+          {% for c in inspection.pending %}
+            <tr>
+              <td>#{{ c.piece_id }}</td>
+              <td>{{ c.edge_cn }}</td>
+              <td><code class="pos">{{ c.start }} – {{ c.end }}</code></td>
+              <td class="num" style="white-space:nowrap">
+                <form method="post" class="inline"
+                      action="{{ url_for('update_edge_check_route', job_id=job.id, check_id=c.id) }}">
+                  <input type="hidden" name="has_burr" value="ok">
+                  <button class="btn small secondary" type="submit">合格</button>
+                </form>
+                <form method="post" class="inline"
+                      action="{{ url_for('update_edge_check_route', job_id=job.id, check_id=c.id) }}">
+                  <input type="hidden" name="has_burr" value="burr">
+                  <button class="btn small danger" type="submit">有毛边</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="muted">当前没有待复检子段。</p>
+      {% endif %}
+
+      <h3 style="margin-top:16px">已复检（{{ inspection.done|length }}）</h3>
+      {% if inspection.done %}
+      <div class="table-scroll" style="max-height:220px">
+        <table>
+          <thead><tr><th>纸片</th><th>边</th><th>刻度起–止</th><th>结果</th></tr></thead>
+          <tbody>
+          {% for c in inspection.done %}
+            <tr>
+              <td>#{{ c.piece_id }}</td>
+              <td>{{ c.edge_cn }}</td>
+              <td><code class="pos">{{ c.start }} – {{ c.end }}</code></td>
+              <td>
+                {% if c.result == '毛边' %}
+                <span class="badge ruined">毛边</span>
+                {% else %}
+                <span class="badge done">合格</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="muted">还没有已复检子段。</p>
+      {% endif %}
+    </div>
+
     <div class="card tight">
       <h2>落刀记录（{{ cuts|length }}）</h2>
       {% if cuts %}

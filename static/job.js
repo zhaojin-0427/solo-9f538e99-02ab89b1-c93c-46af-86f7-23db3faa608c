@@ -68,4 +68,35 @@
       if (form && form.scrollIntoView) form.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   });
+
+  // Burr report: show the valid edge-local integer interval for the choice.
+  var burrPiece = document.getElementById("burr-piece");
+  var burrEdge = document.getElementById("burr-edge");
+  var burrHint = document.getElementById("burr-hint");
+  var burrStart = document.getElementById("burr-start");
+  var burrEnd = document.getElementById("burr-end");
+
+  function updateBurrHint() {
+    if (!burrPiece || !burrPiece.selectedOptions.length || !burrEdge) return;
+    var opt = burrPiece.selectedOptions[0];
+    var edge = burrEdge.value;
+    var lo, hi, axisLabel;
+    if (edge === "N" || edge === "S") {
+      lo = Number(opt.dataset.x0); hi = Number(opt.dataset.x1);
+      axisLabel = "横边，自左端量 x";
+    } else {
+      lo = Number(opt.dataset.y0); hi = Number(opt.dataset.y1);
+      axisLabel = "竖边，自上端量 y";
+    }
+    burrHint.textContent =
+      "纸片 #" + burrPiece.value + " 的该边有效整数刻度：" +
+      lo + " ≤ 起点 < 终点 ≤ " + hi + "（" + axisLabel + "）";
+    if (burrStart) burrStart.min = lo;
+    if (burrEnd) burrEnd.max = hi;
+  }
+  if (burrPiece) {
+    burrPiece.addEventListener("change", updateBurrHint);
+    burrEdge.addEventListener("change", updateBurrHint);
+    updateBurrHint();
+  }
 })();

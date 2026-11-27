@@ -20,6 +20,8 @@ from samples import SAMPLE_BY_KEY, SAMPLES
 from solver import Box, Rect, plan_state
 from validation import ValidationError, frames_from_form, parse_job_payload
 
+EDGE_NAME_CN = {"N": "横边(上)", "S": "横边(下)", "W": "竖边(左)", "E": "竖边(右)"}
+
 
 def create_app(db_path: Optional[str] = None) -> Flask:
     app = Flask(__name__)
@@ -150,6 +152,52 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             "lines": line_views,
         }
 
+    def build_inspection(job_id: int) -> Dict[str, Any]:
+        """Burr reports plus the pending/done re-inspection checklist."""
+        db = app.config["DB_PATH"]
+        pieces_by_id = {p["id"]: p for p in storage.list_pieces(db, job_id)}
+
+        def view(rows):
+            out = []
+            for c in rows:
+                p = pieces_by_id.get(c["piece_id"])
+                out.append(
+                    {
+                        "id": c["id"],
+                        "piece_id": c["piece_id"],
+                        "piece_status": p["status"] if p else "gone",
+                        "edge": c["edge"],
+                        "edge_cn": EDGE_NAME_CN[c["edge"]],
+                        "axis": c["axis"],
+                        "start": c["seg_start"],
+                        "end": c["seg_end"],
+                        "status": c["status"],
+                        "result": c["result"],
+                        "checked_at": c["checked_at"],
+                    }
+                )
+            return out
+
+        pending = view(storage.list_edge_checks(db, job_id, "pending"))
+        done = view(storage.list_edge_checks(db, job_id, "done"))
+        report_views = [
+            {
+                "id": r["id"],
+                "piece_id": r["piece_id"],
+                "edge": r["edge"],
+                "edge_cn": EDGE_NAME_CN[r["edge"]],
+                "start": r["rep_start"],
+                "end": r["rep_end"],
+            }
+            for r in storage.list_edge_reports(db, job_id)
+        ]
+        return {
+            "reports": report_views,
+            "checks": pending + done,
+            "pending": pending,
+            "done": done,
+        }
+
     # ------------------------------------------------------------------
     # Pages
     # ------------------------------------------------------------------
@@ -230,6 +278,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         ruined = sum(1 for f in frames if f["status"] == "ruined")
         pending = sum(1 for f in frames if f["status"] == "pending")
         first_step = plan["steps"][0] if plan["steps"] else None
+        inspection = build_inspection(job_id)
         return render_template(
             "job.html",
             job=job,
@@ -240,6 +289,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             diagram=diagram,
             active_pieces=active_pieces,
             first_step=first_step,
+            inspection=inspection,
+            edge_name_cn=EDGE_NAME_CN,
             counts={"done": done, "ruined": ruined, "pending": pending},
         )
 
@@ -323,6 +374,126 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "新成品：" + "、".join(x["name"] for x in result["finished"]) + "。"
             )
         flash(" ".join(bits), "ok")
+        return redirect(url_for("job_page", job_id=job_id))
+
+    @app.post("/jobs/<int:job_id>/edge-reports")
+    def create_edge_report_route(job_id: int):
+        if _load_job_or_none(job_id) is None:
+            if request.is_json:
+                return jsonify({"ok": False, "error": "job not found"}), 404
+            flash("印张不存在。", "error")
+            return redirect(url_for("index"))
+
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+            try:
+                piece_id = int(data.get("piece_id"))
+                edge = str(data.get("edge", "")).upper()
+                start = int(data.get("start"))
+                end = int(data.get("end"))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "参数必须是整数。"}), 400
+            try:
+                result = storage.create_edge_report(
+                    app.config["DB_PATH"], job_id, piece_id, edge, start, end
+                )
+            except storage.CheckRejected as cr:
+                return (
+                    jsonify(
+                        {"ok": False, "error_code": cr.code, "error": cr.message}
+                    ),
+                    409,
+                )
+            return jsonify({"ok": True, "result": result})
+
+        form = request.form
+        try:
+            piece_id = int(form.get("piece_id", ""))
+            edge = str(form.get("edge", "")).upper()
+            start = int(str(form.get("start", "")).strip())
+            end = int(str(form.get("end", "")).strip())
+        except (TypeError, ValueError):
+            flash("纸片、边和整数毫米区间都要填写正确。", "error")
+            return redirect(url_for("job_page", job_id=job_id))
+        try:
+            result = storage.create_edge_report(
+                app.config["DB_PATH"], job_id, piece_id, edge, start, end
+            )
+        except storage.CheckRejected as cr:
+            flash(cr.message, "error")
+            return redirect(url_for("job_page", job_id=job_id))
+
+        if result["opened"]:
+            parts = [
+                f"#{o['piece_id']} {EDGE_NAME_CN[o['edge']]} "
+                f"[{o['start']}, {o['end']})"
+                for o in result["opened"]
+            ]
+            flash(
+                f"已登记毛边，并在刀口另一侧开出 {len(parts)} 条待复检子段："
+                + "；".join(parts)
+                + "。",
+                "ok",
+            )
+        else:
+            flash(
+                "毛边已登记；该区间只与对片边端点相接，按规则无需复检。",
+                "ok",
+            )
+        return redirect(url_for("job_page", job_id=job_id))
+
+    @app.post("/jobs/<int:job_id>/edge-checks/<int:check_id>")
+    def update_edge_check_route(job_id: int, check_id: int):
+        if _load_job_or_none(job_id) is None:
+            if request.is_json:
+                return jsonify({"ok": False, "error": "job not found"}), 404
+            flash("印张不存在。", "error")
+            return redirect(url_for("index"))
+
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+            has_burr = bool(data.get("has_burr"))
+            try:
+                result = storage.update_edge_check(
+                    app.config["DB_PATH"], job_id, check_id, has_burr
+                )
+            except storage.CheckRejected as cr:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error_code": cr.code,
+                            "error": cr.message,
+                            **cr.extra,
+                        }
+                    ),
+                    409,
+                )
+            return jsonify({"ok": True, "result": result})
+
+        form = request.form
+        has_burr = str(form.get("has_burr", "")) == "burr"
+        try:
+            result = storage.update_edge_check(
+                app.config["DB_PATH"], job_id, check_id, has_burr
+            )
+        except storage.CheckRejected as cr:
+            if cr.extra.get("relocated"):
+                locs = "；".join(
+                    f"#{r['piece_id']} {EDGE_NAME_CN[r['edge']]} "
+                    f"[{r['start']}, {r['end']})（{r['status']}）"
+                    for r in cr.extra["relocated"]
+                )
+                flash(cr.message + f" 新的复检位置：{locs}。", "error")
+            else:
+                flash(cr.message, "error")
+            return redirect(url_for("job_page", job_id=job_id))
+        flash(
+            f"已登记复检结果：纸片 #{result['piece_id']} "
+            f"{EDGE_NAME_CN[result['edge']]} [{result['start']}, {result['end']})"
+            f" → {result['result']}。",
+            "ok",
+        )
         return redirect(url_for("job_page", job_id=job_id))
 
     @app.post("/jobs/<int:job_id>/reset")

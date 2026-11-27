@@ -25,23 +25,30 @@
    - 纸片已裁过并分成两片（`already_split`）；
    - 纸片已是四边重合的成品（`finished`，含状态滞后的几何兜底）；
    - 刀位不在纸片严格内部（`outside`，贴边 `pos==x0/x1` 或越界都拒）。
-5. **持久化**：SQLite 四张表 `jobs / frames / pieces / cuts`；
+5. **持久化**：SQLite 六张表 `jobs / frames / pieces / cuts / edge_reports / edge_checks`；
    登记用 `BEGIN IMMEDIATE` 事务；外键级联；提供“重新开始”和删除印张。
 6. **可视化操作页**：按比例 SVG 画出纸张、当前纸片（#编号）、画框状态、带序号的推荐刀线；
    统计卡、切序列表、登记表单（“填入登记”一键带入推荐刀位，可改偏）、当前纸片树、落刀记录。
-7. **部署**：`Dockerfile` + `docker-compose.yml`（命名卷 `/data` 持久化 SQLite，带 healthcheck）。
+7. **毛边复检（对片追溯）**：装裱员在裁切页选纸片和边，填“从横边左端/竖边上端量起”的整数毫米
+   左闭右开区间；系统沿裁切树向上找到切出该边的那一刀，在刀口另一侧、仍保留对应区段的纸片上
+   按各片自身刻度开出待复检子段。原纸边没有对片（拒绝并提示）、只碰端点的子段不开复检。
+   复检员可对每个待检子段登记“合格/有毛边”，列表分“待复检/已复检”。复检期间照常落刀，
+   子片只继承自己留下那段旧边上的待检区间与已检结果（裁剪到存活区段、状态随行）；
+   若落刀先入账，用旧纸片号提交复检会被拒绝并显示新的复检位置。重新开始/删除印张时连带清理。
+8. **部署**：`Dockerfile` + `docker-compose.yml`（命名卷 `/data` 持久化 SQLite，带 healthcheck）。
+   旧 SQLite 卷（仅四表）重启时由 `CREATE TABLE IF NOT EXISTS` 自动补出两张复检表，可接着用。
 
 ## 目录
 
 ```
-app.py            Flask 路由 / 视图模型（SVG 投影）
+app.py            Flask 路由 / 视图模型（SVG 投影、复检视图）
 solver.py         纯函数 Guillotine DP 与切序重建
-storage.py        SQLite schema、查询、落刀登记事务与三类拒绝
+storage.py        SQLite schema、查询、落刀登记事务、毛边复检领域逻辑与三类拒绝
 validation.py     录入解析与校验
 samples.py        两个内置示例（必舍小画风车、偏刀练习）
 templates/        base/index/job.html
 static/           style.css editor.js job.js
-tests/            15 个 unittest（求解器 + HTTP/持久化/拒绝/偏刀）
+tests/            unittest（求解器 + HTTP/持久化/拒绝/偏刀 + 15 个复检用例）
 Dockerfile  docker-compose.yml  requirements.txt
 ```
 
@@ -129,6 +136,42 @@ x 区间内、任意贯穿横线都严格处在某幅画的 y 区间内，所以
   - `node --check static/*.js` 语法通过；所有 Python 文件 `py_compile` 通过；
     `docker-compose.yml` 经 PyYAML 解析通过。
 
+## 毛边复检的数据模型与规则
+
+- `edge_reports`：装裱员上报的一条毛边（纸片、边 N/E/S/W、沿边整数区间 `[rep_start, rep_end)`）。
+- `edge_checks`：开在对片上的待检/已检子段，坐标是共享刀线轴上的绝对毫米
+  （横边沿 x、竖边沿 y），`status` 为 `pending/done`，`result` 为“合格/毛边”。
+  `origin_check_id` 指向落刀前的父行，形成继承链；`source_report_id` 回溯到毛边上报。
+- **找刀**：从报告纸片沿 `parent_id` 上溯，找第一条“方向与该边一致、刀位等于该边坐标”的
+  落刀记录；上溯到根都没有就是原纸边，返回 `sheet_edge` 拒绝。刀的对侧子树（sibling）即对片，
+  取其当前所有叶子，对边名取对侧（W↔E、N↔S），区间与叶子该边刻度取正长度交集；
+  交集为空（只端点相接）不开复检。
+- **落刀继承**：一张纸片被切时，它身上的每条复检行只迁移到“仍保留该边”的子片，
+  区间裁剪到子片存活段，`pending/done` 与已检结果随行；新切出的刀口不继承任何旧复检，
+  其他分支完全不重算。父行保留（标记为被继承）以便旧号提交时能反查新位置，
+  活列表只显示所属纸片仍是叶子的行。
+- **旧号拒绝**：复检登记时若该行已被继承（或纸片已分），返回 `piece_split` 并在
+  `relocated` 中给出当前子片号、边、起止刻度；表单流以 flash 显示“新的复检位置”。
+- 重新开始清空两张复检表；删除印张靠外键 `ON DELETE CASCADE` 全量带走。
+
+## 本次复检功能实测结果（环境：Linux + Python 3.11，Flask 3.1.3 装在本地 target 目录）
+
+- `python -m unittest discover -s tests`：**30/30 通过**（原 15 个回归全绿 + 新增 15 个复检用例，
+  覆盖原纸边拒绝、对片定位与对侧边名、端点跳过、区间裁剪、合格/毛边登记、垂直于旧边分切的
+  继承与状态随行、平行切只留单侧、旧号拒绝+新位置、其他分支不重算、reset/delete 清理、
+  旧四表卷自动迁移、HTTP/JSON 与重启持久化）。
+- 真实起 Flask 走 HTTP 的端到端（120×90 单框）：
+  - `V50` 分根片为 #2/#3；对 #3 的 W 边报毛边 `[10,45)`，在对片 #2 的 **E 边**开出
+    `[10,45)` 待检；对根片 #1 报 N 边毛边返回 409 `sheet_edge`；
+  - 在 #2 上落 `H40`（垂直于旧 E 边）分成 #4/#5；用**旧 check 号**提交复检返回 409
+    `piece_split`，`relocated` 给出 `#4 E [10,40)` 与 `#5 E [40,45)` 两条新待检；
+    改用新号登记均成功，页面“待复检（0）/已复检（2）”；
+  - 纯端点相接（区间 `[0,40)` 对下叶子只碰 y=40）实测开出 **0** 条复检；
+  - 无 JS 表单 POST 的 flash：旧号提示“已再次落刀分成子片…新的复检位置：#4…#5…”，
+    原纸边提示“是原纸边，没有对片，无需复检”；
+  - 用同一 SQLite 文件换端口重启，待检/已检计数与记录都在；删除印张后五张表全部归零。
+- `node --check static/*.js`、全部 Python 文件 `py_compile` 通过。
+
 ## 缺项与限制（如实说明）
 
 1. **本环境没有 docker / docker compose 可执行程序与守护进程，因此 `docker compose up --build`
@@ -144,3 +187,5 @@ x 区间内、任意贯穿横线都严格处在某幅画的 y 区间内，所以
 5. 面向单个裁纸工位：compose 固定 1 个 gunicorn worker；多 worker/多机并发虽有
    `BEGIN IMMEDIATE` 兜底，但未做压测。没有用户/权限体系。
 6. 没有做撤销单刀（只能整单“重新开始”）、刀缝宽度/刀具补偿、旋转画框等扩展。
+7. 毛边区间与落刀一样只收整数毫米；复检沿“同一条物理刀线”追溯，假设刀缝为 0，
+   不建模同位置重复落刀/刀宽；被切坏（ruined）画框不影响复检，复检只跟纸片边走。
